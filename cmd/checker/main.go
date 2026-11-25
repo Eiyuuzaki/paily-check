@@ -53,6 +53,13 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	// shutdownGrace bounds how long SIGTERM waits for the in-flight cycle to unwind.
+	// A full cycle takes 17-29 minutes on this deployment, so waiting for it to
+	// finish is not an option: docker kills the container 10s after SIGTERM by
+	// default. Cancelling stops new nodes from starting (worker.RunNodes returns
+	// early from sem.Acquire), so only the nodes already in flight have to finish.
+	const shutdownGrace = 60 * time.Second
+
 	var background sync.WaitGroup
 	if strings.EqualFold(cfg.Deep.Geo.Mode, "mmdb") && cfg.Deep.Geo.MmdbPath != "" {
 		updater := geoMacro.NewMMDBUpdater(cfg.Deep.Geo.MmdbPath, geoMacro.DefaultMMDBUpdateURL, geoMacro.DefaultMMDBUpdateInterval)
@@ -111,7 +118,18 @@ func main() {
 		}
 		log.Printf("checker: starting pipeline for %d nodes", len(nodes))
 
-		results := checker.Run(context.Background(), nodes, v, cfg)
+		// ctx, not context.Background(): a cancelled run must stop starting new
+		// nodes so shutdown is bounded. Background() detached the cycle from the
+		// signal handler entirely, which is why SIGTERM could not interrupt it.
+		results := checker.Run(ctx, nodes, v, cfg)
+
+		// A cancelled run covers only the nodes it reached. Posting it would tell
+		// core that every unvisited node kept its previous state, and the next
+		// cycle would then blend two different rounds. Discard instead.
+		if ctx.Err() != nil {
+			log.Printf("checker: shutdown during pipeline, discarding %d partial results", len(results))
+			return true
+		}
 
 		// Sentinel re-check before posting: an outage that started mid-cycle
 		// poisons every result collected after it - discard instead of posting.
@@ -195,6 +213,25 @@ func main() {
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	<-quit
 	log.Printf("checker: shutting down")
+	// Stop the scheduler first so no new cycle starts, then cancel to unwind the
+	// current one.
+	c.Stop()
 	cancel()
+
+	// Poll `running` rather than waiting on a WaitGroup: runOnce may still be
+	// entering when this runs, and a positive Add that races with Wait is a data
+	// race the docs forbid. `running` is already 1 for the whole cycle (CAS at
+	// entry, Store(0) on exit), so it doubles as the barrier.
+	deadline := time.Now().Add(shutdownGrace)
+	for running.Load() != 0 && time.Now().Before(deadline) {
+		time.Sleep(100 * time.Millisecond)
+	}
+	if running.Load() == 0 {
+		log.Printf("checker: in-flight cycle finished, exiting cleanly")
+	} else {
+		// Bounded on purpose: a wedged pipeline must not hold the container open
+		// until docker SIGKILLs it with no explanation in the log.
+		log.Printf("checker: grace %s elapsed with a cycle still running, exiting anyway", shutdownGrace)
+	}
 	background.Wait()
 }
