@@ -150,7 +150,16 @@ func downloadOnce(ctx context.Context, v interfaces.Vendor, dlURL string, wc *wr
 			return v.DialTCP(dCtx, dlURL, interfaces.ROptionsTCP)
 		},
 		ResponseHeaderTimeout: 10 * time.Second,
-		DisableKeepAlives:     true,
+		// Keep-alives ON. With them disabled every completed body meant a fresh
+		// TLS + WebSocket handshake through the proxy, and the dial counter showed
+		// 8.5-16.1 dials per node against 4 worker threads: a node fast enough to
+		// finish the body inside the 8s window reconnected several times. Each of
+		// those is another connection at the Cloudflare Worker, which is the
+		// resource an abuse report is about. Reusing the connection measures the
+		// same throughput for a quarter of the handshakes.
+		MaxIdleConns:        4,
+		MaxIdleConnsPerHost: 4,
+		IdleConnTimeout:     30 * time.Second,
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
