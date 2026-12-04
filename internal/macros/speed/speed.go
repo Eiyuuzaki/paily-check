@@ -129,11 +129,30 @@ func (wc *writeCounter) take() uint64 {
 // downloadLoop opens an HTTP GET to url through the vendor, copies the body
 // into wc (which just counts bytes), and repeats until ctx is cancelled.
 func downloadLoop(ctx context.Context, v interfaces.Vendor, url string, wc *writeCounter) {
+	// One transport for the whole loop. It used to be built inside downloadOnce,
+	// so every call started with an empty connection pool and each completed body
+	// forced a fresh TLS + WebSocket handshake through the proxy: the dial counter
+	// showed 8.5-20.1 dials per node against 4 worker threads. Every one of those
+	// is another connection at the Cloudflare Worker, which is the resource the
+	// 2026-12-04 abuse report was about. Hoisting it here is what makes reuse
+	// possible; the keep-alive flags alone did nothing.
+	transport := &http.Transport{
+		DialContext: func(dCtx context.Context, _, _ string) (net.Conn, error) {
+			return v.DialTCP(dCtx, url, interfaces.ROptionsTCP)
+		},
+		ResponseHeaderTimeout: 10 * time.Second,
+		MaxIdleConns:          4,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       30 * time.Second,
+	}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport}
+
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := downloadOnce(ctx, v, url, wc); err != nil {
+		if err := downloadOnce(ctx, client, url, wc); err != nil {
 			// short pause before retry to avoid tight loop on persistent failure
 			select {
 			case <-ctx.Done():
@@ -144,30 +163,14 @@ func downloadLoop(ctx context.Context, v interfaces.Vendor, url string, wc *writ
 	}
 }
 
-func downloadOnce(ctx context.Context, v interfaces.Vendor, dlURL string, wc *writeCounter) error {
-	transport := &http.Transport{
-		DialContext: func(dCtx context.Context, _, _ string) (net.Conn, error) {
-			return v.DialTCP(dCtx, dlURL, interfaces.ROptionsTCP)
-		},
-		ResponseHeaderTimeout: 10 * time.Second,
-		// Keep-alives ON. With them disabled every completed body meant a fresh
-		// TLS + WebSocket handshake through the proxy, and the dial counter showed
-		// 8.5-16.1 dials per node against 4 worker threads: a node fast enough to
-		// finish the body inside the 8s window reconnected several times. Each of
-		// those is another connection at the Cloudflare Worker, which is the
-		// resource an abuse report is about. Reusing the connection measures the
-		// same throughput for a quarter of the handshakes.
-		MaxIdleConns:        4,
-		MaxIdleConnsPerHost: 4,
-		IdleConnTimeout:     30 * time.Second,
-	}
-
+// downloadOnce performs one GET using the caller's client, whose transport is
+// shared across the whole measurement so connections are reused.
+func downloadOnce(ctx context.Context, client *http.Client, dlURL string, wc *writeCounter) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
 	if err != nil {
 		return err
 	}
 
-	client := &http.Client{Transport: transport}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
