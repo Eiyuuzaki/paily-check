@@ -193,13 +193,21 @@ func run(ctx context.Context, nodes []client.Node, v interfaces.Vendor, cfg *con
 	// ------------------------------------------------------------------
 	var speedResults map[string]int
 	if cfg.Deep.Speed.Enabled {
-		t0 = time.Now()
-		costBefore = vendor.Dials()
-		tracker.Start("Speed Test", alive)
-		speedResults = deep.RunSpeed(ctx, aliveNodes, v, &cfg.Deep.Speed, tracker)
-		tracker.Done()
-		logProbeCost("speed", costBefore, alive)
-		logMetrics("Speed test", fmt.Sprintf("total=%d", alive), time.Since(t0), alive)
+		// Only nodes core flagged as due. Measuring every survivor every round
+		// cost ~39 minutes and 17-56 GB/day for a number that barely moves; core
+		// now hands back needs_speed=false for nodes with a recent reading.
+		speedTargets := nodesNeedingSpeed(aliveNodes)
+		if len(speedTargets) == 0 {
+			log.Printf("[speed test] %d survivors, none due for a re-measure", alive)
+		} else {
+			t0 = time.Now()
+			costBefore = vendor.Dials()
+			tracker.Start("Speed Test", len(speedTargets))
+			speedResults = deep.RunSpeed(ctx, speedTargets, v, &cfg.Deep.Speed, tracker)
+			tracker.Done()
+			logProbeCost("speed", costBefore, len(speedTargets))
+			logMetrics("Speed test", fmt.Sprintf("total=%d due=%d", alive, len(speedTargets)), time.Since(t0), len(speedTargets))
+		}
 	} else {
 		log.Printf("[speed test] disabled")
 	}
@@ -384,4 +392,20 @@ func logMetrics(phase string, extra string, dur time.Duration, nodeCount int) {
 	}
 	log.Printf("[%-22s] %s duration=%.1fs rate=%.1f nodes/s",
 		phase, extra, dur.Seconds(), rate)
+}
+
+// nodesNeedingSpeed keeps only the nodes core flagged as due for a throughput
+// re-measure (needs_speed). Core decides, because it holds each node's last
+// reading; the checker would otherwise have to re-download a number that has
+// not changed, at 39 minutes and 17-56 GB per round.
+func nodesNeedingSpeed(nodes []client.Node) []client.Node {
+	out := make([]client.Node, 0, len(nodes))
+	for _, n := range nodes {
+		// nil means core did not send the field (an older core): measure, never
+		// silently disable the phase.
+		if n.NeedsSpeed == nil || *n.NeedsSpeed {
+			out = append(out, n)
+		}
+	}
+	return out
 }

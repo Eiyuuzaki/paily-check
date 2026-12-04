@@ -27,6 +27,13 @@ type Node struct {
 	Protocol string                 `json:"protocol"`
 	Raw      map[string]interface{} `json:"raw"`
 	ProbeRaw map[string]interface{} `json:"-"` // selected dialing snapshot for this check cycle
+	// NeedsSpeed is core's decision on whether this node's throughput reading is
+	// stale enough to measure again. Core owns the policy (refresh interval and,
+	// later, distribution awareness); the checker only honours the flag.
+	//
+	// A pointer, not a bool: an absent field must mean "measure" so that a core
+	// predating this field cannot silently switch the speed phase off.
+	NeedsSpeed *bool `json:"needs_speed"`
 }
 
 // InitialResult carries the outcome of the initial latency check.
