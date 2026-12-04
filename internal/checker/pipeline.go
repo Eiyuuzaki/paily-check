@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -411,22 +412,24 @@ func nodesNeedingSpeed(nodes []client.Node) []client.Node {
 	return out
 }
 
-// dedupeSpeedTargets keeps ONE node per shared back end before the download
-// phase. Hundreds of nodes routinely point at the same Cloudflare Worker and
-// differ only in the reverse-proxy hop in front of it, so measuring each one
-// downloads the same bytes over the same Worker again: on 2026-12-04 that was
-// 582 nodes behind a single domain, 4.67 GB in 80 minutes, and Cloudflare
-// answered with a Network-abuse report that 403'd the domain and emptied 54% of
-// the pool. One representative per back end measures the same thing for 1/582
-// of the traffic.
+// dedupeSpeedTargets removes duplicate entries for the SAME MACHINE before the
+// download phase. It deliberately does NOT dedupe by Worker/SNI: the reverse
+// proxy in front of a Worker is the bottleneck, and two nodes behind the same
+// Worker measured 68 KB/s and 685 KB/s on 2026-12-04, a ten-fold spread. One
+// reading per Worker would mislabel nine of those ten nodes.
 //
-// The key is the Worker identity (SNI, else Host, else server), matching what
-// core already uses to cap a Worker's share of the subscription.
+// Machine identity is server:port, which is what the node actually dials. A
+// duplicate here means the same hop appeared twice (same host published on two
+// ports is kept: those are different listeners and can differ).
+//
+// The traffic problem that caused the 2026-12-04 abuse (582 nodes behind one
+// domain, 4.67 GB in 80 minutes) is addressed by scheduling instead: a six-hour
+// cycle, and a refresh window that spreads samples across the day.
 func dedupeSpeedTargets(nodes []client.Node) []client.Node {
 	out := make([]client.Node, 0, len(nodes))
 	seen := make(map[string]struct{}, len(nodes))
 	for _, n := range nodes {
-		key := speedBackendKey(n)
+		key := speedMachineKey(n)
 		if key != "" {
 			if _, dup := seen[key]; dup {
 				continue
@@ -438,26 +441,31 @@ func dedupeSpeedTargets(nodes []client.Node) []client.Node {
 	return out
 }
 
-// speedBackendKey names the back end a node ultimately reaches. An empty key
-// means "unknown", and those nodes are always measured rather than deduped away.
-func speedBackendKey(n client.Node) string {
+// speedMachineKey identifies the machine a node dials: server plus port. An
+// empty key means "unknown", and those nodes are always measured rather than
+// deduped away.
+func speedMachineKey(n client.Node) string {
 	if n.Raw == nil {
 		return ""
 	}
-	for _, field := range []string{"servername", "sni"} {
-		if v, ok := n.Raw[field].(string); ok && v != "" {
-			return "sni:" + v
-		}
+	server, _ := n.Raw["server"].(string)
+	if server == "" {
+		return ""
 	}
-	if opts, ok := n.Raw["ws-opts"].(map[string]any); ok {
-		if headers, ok := opts["headers"].(map[string]any); ok {
-			if v, ok := headers["Host"].(string); ok && v != "" {
-				return "sni:" + v
-			}
-		}
+	// Ports arrive as a number in some sources and a string in others.
+	var port string
+	switch v := n.Raw["port"].(type) {
+	case string:
+		port = v
+	case float64:
+		port = strconv.FormatInt(int64(v), 10)
+	case int:
+		port = strconv.Itoa(v)
+	case int64:
+		port = strconv.FormatInt(v, 10)
 	}
-	if v, ok := n.Raw["server"].(string); ok && v != "" {
-		return "server:" + v
+	if port == "" {
+		return "server:" + server
 	}
-	return ""
+	return "server:" + server + ":" + port
 }
