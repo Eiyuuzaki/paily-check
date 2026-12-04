@@ -196,7 +196,8 @@ func run(ctx context.Context, nodes []client.Node, v interfaces.Vendor, cfg *con
 		// Only nodes core flagged as due. Measuring every survivor every round
 		// cost ~39 minutes and 17-56 GB/day for a number that barely moves; core
 		// now hands back needs_speed=false for nodes with a recent reading.
-		speedTargets := nodesNeedingSpeed(aliveNodes)
+		due := nodesNeedingSpeed(aliveNodes)
+		speedTargets := dedupeSpeedTargets(due)
 		if len(speedTargets) == 0 {
 			log.Printf("[speed test] %d survivors, none due for a re-measure", alive)
 		} else {
@@ -408,4 +409,55 @@ func nodesNeedingSpeed(nodes []client.Node) []client.Node {
 		}
 	}
 	return out
+}
+
+// dedupeSpeedTargets keeps ONE node per shared back end before the download
+// phase. Hundreds of nodes routinely point at the same Cloudflare Worker and
+// differ only in the reverse-proxy hop in front of it, so measuring each one
+// downloads the same bytes over the same Worker again: on 2026-12-04 that was
+// 582 nodes behind a single domain, 4.67 GB in 80 minutes, and Cloudflare
+// answered with a Network-abuse report that 403'd the domain and emptied 54% of
+// the pool. One representative per back end measures the same thing for 1/582
+// of the traffic.
+//
+// The key is the Worker identity (SNI, else Host, else server), matching what
+// core already uses to cap a Worker's share of the subscription.
+func dedupeSpeedTargets(nodes []client.Node) []client.Node {
+	out := make([]client.Node, 0, len(nodes))
+	seen := make(map[string]struct{}, len(nodes))
+	for _, n := range nodes {
+		key := speedBackendKey(n)
+		if key != "" {
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
+// speedBackendKey names the back end a node ultimately reaches. An empty key
+// means "unknown", and those nodes are always measured rather than deduped away.
+func speedBackendKey(n client.Node) string {
+	if n.Raw == nil {
+		return ""
+	}
+	for _, field := range []string{"servername", "sni"} {
+		if v, ok := n.Raw[field].(string); ok && v != "" {
+			return "sni:" + v
+		}
+	}
+	if opts, ok := n.Raw["ws-opts"].(map[string]any); ok {
+		if headers, ok := opts["headers"].(map[string]any); ok {
+			if v, ok := headers["Host"].(string); ok && v != "" {
+				return "sni:" + v
+			}
+		}
+	}
+	if v, ok := n.Raw["server"].(string); ok && v != "" {
+		return "server:" + v
+	}
+	return ""
 }
