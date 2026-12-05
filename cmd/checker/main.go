@@ -37,7 +37,21 @@ const (
 // cycleTimeout bounds one cycle. Healthy cycles finish well inside it; a wedged
 // one is cancelled so the scheduler can start the next round instead of hanging
 // until someone notices. See the call site for why this exists.
-const cycleTimeout = 3 * time.Hour
+//
+// The value comes from schedule.cycle_timeout_minutes. A hardcoded 3h was wrong
+// in both directions: healthy cycles are 20-25 minutes at the current pool size,
+// so a stall burned half a 6-hour period before anything retried, while the
+// bound still had to be raised by hand (and recompiled) whenever the pool grew.
+const defaultCycleTimeout = 45 * time.Minute
+
+// cycleTimeoutOf resolves the configured bound, falling back to the default.
+func cycleTimeoutOf(cfg *config.Config) time.Duration {
+	minutes := cfg.Schedule.CycleTimeoutMinutes
+	if minutes <= 0 {
+		return defaultCycleTimeout
+	}
+	return time.Duration(minutes) * time.Minute
+}
 
 func main() {
 	configPath := flag.String("config", "config.yaml", "path to YAML config file")
@@ -133,6 +147,7 @@ func main() {
 		// traffic for twelve hours, and nothing detected it — the container was Up
 		// and RestartCount was 0, so no restart policy could have helped either.
 		// The longest healthy cycle on record is 2529 nodes in ~1.5h.
+		cycleTimeout := cycleTimeoutOf(cfg)
 		cycleCtx, cycleCancel := context.WithTimeout(ctx, cycleTimeout)
 		results := checker.Run(cycleCtx, nodes, v, cfg)
 		cycleCancel()

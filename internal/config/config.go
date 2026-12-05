@@ -24,6 +24,14 @@ type ScheduleConfig struct {
 	// UrgentPollSeconds is how often the checker asks paily-core whether an
 	// operator queued a recheck. 0 disables polling, leaving only the cron.
 	UrgentPollSeconds int `yaml:"urgent_poll_seconds"`
+	// CycleTimeoutMinutes bounds one cycle. A wedged cycle is cancelled so the
+	// scheduler can start the next round instead of hanging until someone
+	// notices.
+	//
+	// It is configurable because the right value depends on pool size: a healthy
+	// cycle is 20-25 minutes at ~730 nodes but was 1.5h at 2529. A fixed 3h bound
+	// meant a stall sat through half a 6-hour period before anything retried.
+	CycleTimeoutMinutes int `yaml:"cycle_timeout_minutes"`
 }
 
 // InitialConfig controls the initial latency pass over all nodes.
@@ -136,6 +144,11 @@ func defaults() *Config {
 		},
 		Schedule: ScheduleConfig{
 			Cron: "0 */30 * * * *",
+			// 45 min: ~1.8x the current healthy cycle (20-25 min at ~730 nodes),
+			// and half the longest cycle on record (1.5h at 2529 nodes). Long
+			// enough not to cancel real work, short enough that a stall costs a
+			// retry rather than a period.
+			CycleTimeoutMinutes: 45,
 			// One minute: an operator enqueue is acted on almost immediately,
 			// and the request is a single row read on the core side.
 			UrgentPollSeconds: 60,
@@ -270,6 +283,7 @@ func applyEnv(cfg *Config) {
 	// Schedule
 	envStr("CHECK_CRON", &cfg.Schedule.Cron)
 	envInt("CHECK_URGENT_POLL_SECONDS", &cfg.Schedule.UrgentPollSeconds)
+	envInt("CHECK_CYCLE_TIMEOUT_MINUTES", &cfg.Schedule.CycleTimeoutMinutes)
 
 	// Initial
 	envStr("INITIAL_PING_URL", &cfg.Initial.PingURL)
