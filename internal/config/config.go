@@ -85,6 +85,22 @@ type SpeedConfig struct {
 	DurationS   int    `yaml:"duration_s"`
 }
 
+// PathConfig controls the data-path verification phase.
+//
+// Latency probing stops at the transport, so a node whose WebSocket upgrade is
+// rejected still reports a healthy latency and keeps its score from an earlier
+// round. This phase fetches a real URL through each node and records whether a
+// request completed, which is the only thing a client cares about.
+type PathConfig struct {
+	Enabled     bool   `yaml:"enabled"`
+	URL         string `yaml:"url"`
+	TimeoutMS   int    `yaml:"timeout_ms"`
+	Concurrency int    `yaml:"concurrency"`
+	// Attempts retries a failing node before it is reported as failed. One
+	// attempt misjudges nodes that hit a transient upstream error.
+	Attempts int `yaml:"attempts"`
+}
+
 // ProgressBarConfig enables the live terminal progress indicator.
 type ProgressBarConfig struct {
 	Enabled bool `yaml:"enabled"`
@@ -96,6 +112,7 @@ type DeepConfig struct {
 	Geo    GeoConfig      `yaml:"geo"`
 	Script ScriptConfig   `yaml:"script"`
 	Speed  SpeedConfig    `yaml:"speed"`
+	Path   PathConfig     `yaml:"path"`
 }
 
 // Config is the root configuration object.
@@ -173,6 +190,13 @@ func defaults() *Config {
 				Enabled:     false,
 				Threads:     4,
 				DurationS:   8,
+			},
+			Path: PathConfig{
+				Enabled:     true,
+				URL:         "https://www.gstatic.com/generate_204",
+				TimeoutMS:   8000,
+				Concurrency: 20,
+				Attempts:    2,
 			},
 		},
 	}

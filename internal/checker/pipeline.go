@@ -13,6 +13,7 @@ import (
 
 	"github.com/openpaily/paily-check/internal/checker/deep"
 	"github.com/openpaily/paily-check/internal/checker/initial"
+	"github.com/openpaily/paily-check/internal/checker/pathcheck"
 	"github.com/openpaily/paily-check/internal/checker/progress"
 	"github.com/openpaily/paily-check/internal/client"
 	"github.com/openpaily/paily-check/internal/config"
@@ -215,6 +216,42 @@ func run(ctx context.Context, nodes []client.Node, v interfaces.Vendor, cfg *con
 	}
 
 	// ------------------------------------------------------------------
+	// Data-path verification
+	// ------------------------------------------------------------------
+	// Latency probing stops at the transport. A node whose WebSocket upgrade is
+	// rejected upstream still answers the handshake, so it reports a healthy
+	// latency and keeps whatever score an earlier round gave it — measured
+	// 2026-12-05, a node held score 1.000 with 78 ms while every request failed
+	// with "unexpected status: 404 Not Found".
+	//
+	// This phase asks the only question that matters to a client: does a request
+	// complete? A failure is recorded on the result so core can drop the node
+	// from distribution instead of shipping a dead entry.
+	var pathResults map[string]pathcheck.Result
+	if cfg.Deep.Path.Enabled {
+		t0 = time.Now()
+		costBefore = vendor.Dials()
+		tracker.Start("Path Verify", alive)
+		pathResults = pathcheck.Verify(ctx, aliveNodes, v, pathcheck.Config{
+			URL:         cfg.Deep.Path.URL,
+			TimeoutMS:   cfg.Deep.Path.TimeoutMS,
+			Concurrency: cfg.Deep.Path.Concurrency,
+			Attempts:    cfg.Deep.Path.Attempts,
+		})
+		tracker.Done()
+		logProbeCost("path", costBefore, alive)
+		failed := 0
+		for _, pr := range pathResults {
+			if !pr.OK {
+				failed++
+			}
+		}
+		logMetrics("Path verify", fmt.Sprintf("total=%d failed=%d", alive, failed), time.Since(t0), alive)
+	} else {
+		log.Printf("[path verify] disabled")
+	}
+
+	// ------------------------------------------------------------------
 	// Assemble final results
 	// ------------------------------------------------------------------
 	for _, node := range aliveNodes {
@@ -282,6 +319,20 @@ func run(ctx context.Context, nodes []client.Node, v interfaces.Vendor, cfg *con
 		if spd, ok := speedResults[node.ID]; ok {
 			kv := spd
 			dr.SpeedKbps = &kv
+		}
+
+		// Path verification travels in Metadata so the wire type stays put.
+		// Core reads path_ok to decide distribution; absent means unverified,
+		// which must not be treated as a failure.
+		if pr, ok := pathResults[node.ID]; ok {
+			if dr.Metadata == nil {
+				dr.Metadata = map[string]any{}
+			}
+			dr.Metadata["path_ok"] = pr.OK
+			dr.Metadata["path_latency_ms"] = pr.LatencyMS
+			if pr.FailReason != "" {
+				dr.Metadata["path_fail_reason"] = pr.FailReason
+			}
 		}
 
 		r.Deep = dr
