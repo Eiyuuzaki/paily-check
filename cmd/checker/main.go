@@ -34,6 +34,11 @@ const (
 	postResultsRetryDelay = time.Second
 )
 
+// cycleTimeout bounds one cycle. Healthy cycles finish well inside it; a wedged
+// one is cancelled so the scheduler can start the next round instead of hanging
+// until someone notices. See the call site for why this exists.
+const cycleTimeout = 3 * time.Hour
+
 func main() {
 	configPath := flag.String("config", "config.yaml", "path to YAML config file")
 	flag.Parse()
@@ -121,7 +126,20 @@ func main() {
 		// ctx, not context.Background(): a cancelled run must stop starting new
 		// nodes so shutdown is bounded. Background() detached the cycle from the
 		// signal handler entirely, which is why SIGTERM could not interrupt it.
-		results := checker.Run(ctx, nodes, v, cfg)
+		//
+		// Bounded by cycleTimeout on top of that. A cycle that wedges used to sit
+		// silently forever: on 2026-12-05 one hung after "cycle complete" at 01:11
+		// with the process still running at 0.01% CPU, produced no Cloudflare
+		// traffic for twelve hours, and nothing detected it — the container was Up
+		// and RestartCount was 0, so no restart policy could have helped either.
+		// The longest healthy cycle on record is 2529 nodes in ~1.5h.
+		cycleCtx, cycleCancel := context.WithTimeout(ctx, cycleTimeout)
+		results := checker.Run(cycleCtx, nodes, v, cfg)
+		cycleCancel()
+		if cycleCtx.Err() == context.DeadlineExceeded {
+			log.Printf("checker: cycle exceeded %s and was cancelled; discarding %d partial results", cycleTimeout, len(results))
+			return true
+		}
 
 		// A cancelled run covers only the nodes it reached. Posting it would tell
 		// core that every unvisited node kept its previous state, and the next
