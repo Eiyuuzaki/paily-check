@@ -44,6 +44,32 @@ const (
 // bound still had to be raised by hand (and recompiled) whenever the pool grew.
 const defaultCycleTimeout = 45 * time.Minute
 
+// cycleGate serializes check cycles. Only one cycle runs at a time, but an
+// urgent poll that arrives mid-cycle is remembered instead of dropped: the
+// finishing cycle drains it as one follow-up round.
+type cycleGate struct {
+	running        atomic.Int32
+	urgentDeferred atomic.Bool
+}
+
+func (g *cycleGate) acquire(urgent bool) bool {
+	if g.running.CompareAndSwap(0, 1) {
+		return true
+	}
+	if urgent {
+		g.urgentDeferred.Store(true)
+	}
+	return false
+}
+
+func (g *cycleGate) release() { g.running.Store(0) }
+
+func (g *cycleGate) takeDeferredUrgent() bool {
+	return g.urgentDeferred.Swap(false)
+}
+
+func (g *cycleGate) isRunning() bool { return g.running.Load() != 0 }
+
 // cycleTimeoutOf resolves the configured bound, falling back to the default.
 func cycleTimeoutOf(cfg *config.Config) time.Duration {
 	minutes := cfg.Schedule.CycleTimeoutMinutes
@@ -90,18 +116,39 @@ func main() {
 		log.Printf("checker: geo mmdb updater enabled for %s", cfg.Deep.Geo.MmdbPath)
 	}
 
-	// running is 1 while a cycle is in progress; CAS ensures at most one
-	// cycle runs at a time — concurrent cron triggers are skipped.
-	var running atomic.Int32
+	// gate serializes cycles and remembers an urgent poll that arrives
+	// mid-cycle, so it runs as a follow-up instead of waiting for the next
+	// cron tick. Concurrent cron triggers are still skipped.
+	gate := &cycleGate{}
 
-	// runOnce encapsulates a single check cycle.
-	// Returns false (skipped) when another cycle is already running.
-	runOnce := func(urgent bool) bool {
-		if !running.CompareAndSwap(0, 1) {
-			log.Printf("checker: cycle already running, skipping trigger")
+	// runOnce encapsulates a single check cycle. It is a variable so the
+	// follow-up drain below can call it after the current cycle releases the
+	// gate; a deferred urgent poll must not recurse while the gate is held.
+	var runOnce func(urgent bool) bool
+	runOnce = func(urgent bool) bool {
+		if !gate.acquire(urgent) {
+			if urgent {
+				log.Printf("checker: cycle already running, urgent recheck deferred to cycle end")
+			} else {
+				log.Printf("checker: cycle already running, skipping trigger")
+			}
 			return false
 		}
-		defer running.Store(0)
+		defer func() {
+			gate.release()
+			// Drain at most one deferred urgent round here: if another poll
+			// arrives during that follow-up, its own release drains the next
+			// one. Checking the queue again at drain time keeps this from
+			// launching an empty round when the queue was already consumed.
+			if gate.takeDeferredUrgent() {
+				if pending, err := cl.UrgentPending(); err != nil {
+					log.Printf("checker: urgent drain poll failed: %v", err)
+				} else if pending > 0 {
+					log.Printf("checker: running deferred urgent recheck for %d node(s)", pending)
+					runOnce(true)
+				}
+			}
+		}()
 
 		// Sentinel: skip the whole cycle when local network is down,
 		// so a router outage cannot produce bogus timeouts that kill alive nodes.
@@ -195,8 +242,9 @@ func main() {
 	// A short poll makes an enqueue effectively immediate at one small request per
 	// interval.
 	//
-	// runOnce() guards itself with a CAS, so a poll that fires mid-cycle is skipped
-	// rather than stacked.
+	// runOnce() guards itself with the gate: a poll that fires mid-cycle is
+	// deferred and drained when that cycle releases the gate, rather than
+	// stacked or dropped.
 	if cfg.Schedule.UrgentPollSeconds > 0 {
 		interval := time.Duration(cfg.Schedule.UrgentPollSeconds) * time.Second
 		log.Printf("checker: polling for urgent rechecks every %s", interval)
@@ -251,15 +299,15 @@ func main() {
 	c.Stop()
 	cancel()
 
-	// Poll `running` rather than waiting on a WaitGroup: runOnce may still be
+	// Poll the gate rather than waiting on a WaitGroup: runOnce may still be
 	// entering when this runs, and a positive Add that races with Wait is a data
-	// race the docs forbid. `running` is already 1 for the whole cycle (CAS at
-	// entry, Store(0) on exit), so it doubles as the barrier.
+	// race the docs forbid. The gate is held for the whole cycle (acquire at
+	// entry, release on exit), so it doubles as the barrier.
 	deadline := time.Now().Add(shutdownGrace)
-	for running.Load() != 0 && time.Now().Before(deadline) {
+	for gate.isRunning() && time.Now().Before(deadline) {
 		time.Sleep(100 * time.Millisecond)
 	}
-	if running.Load() == 0 {
+	if !gate.isRunning() {
 		log.Printf("checker: in-flight cycle finished, exiting cleanly")
 	} else {
 		// Bounded on purpose: a wedged pipeline must not hold the container open
