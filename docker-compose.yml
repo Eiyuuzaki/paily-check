@@ -5,6 +5,7 @@ services:
       dockerfile: Dockerfile
     image: paily-check:latest
     restart: unless-stopped
+    stop_grace_period: 75s
     environment:
       TZ: "${TZ:-Asia/Shanghai}"
       PAILY_CORE_URL: "${PAILY_CORE_URL:?PAILY_CORE_URL is required}"

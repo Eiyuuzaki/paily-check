@@ -6,6 +6,7 @@ import (
 	"context"
 	"log"
 	"sync"
+	"time"
 
 	"github.com/openpaily/paily-check/internal/checker/probeurl"
 	"github.com/openpaily/paily-check/internal/checker/progress"
@@ -21,33 +22,38 @@ import (
 //
 // Returns one client.CheckResult per node. Deep is always nil (filled in
 // detailed checks). The caller uses InitialResult.LatencyMS to decide whether a
-// node advances.
+// node advances. A cancelled pass returns nil rather than a partial round.
 func RunAll(ctx context.Context, nodes []client.Node, vendorBase interfaces.Vendor, cfg *config.InitialConfig, tracker *progress.Tracker) []client.CheckResult {
 	concurrency := cfg.Concurrency
 	if concurrency <= 0 {
 		concurrency = 50
 	}
 
-	// A buffered channel, not semaphore.Weighted. Acquire reports context
-	// cancellation as an error, and there is no correct result to record for a
-	// node that was never probed: writing -1 reports "dead" for a node the round
-	// simply did not reach, which the windowed verdict (ok_count >= bad_count)
-	// then turns into a kill after two such rounds. Run is handed a context that
-	// is never cancelled — cmd/checker passes context.Background() — so that path
-	// could not run anyway; a channel has no such path at all.
+	// Acquire before spawning so cancellation stops dispatch without leaving
+	// a goroutine per unstarted node waiting for the semaphore.
 	sem := make(chan struct{}, concurrency)
 	results := make([]client.CheckResult, len(nodes))
 	wg := sync.WaitGroup{}
 
+dispatch:
 	for i, node := range nodes {
-		i, node := i, node
+		if ctx.Err() != nil {
+			break
+		}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			break dispatch
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			defer tracker.Inc()
-
-			sem <- struct{}{}
 			defer func() { <-sem }()
+			if ctx.Err() != nil {
+				return
+			}
+			defer tracker.Inc()
+			defer func() { results[i].CheckedAt = time.Now().UTC() }()
 
 			// An unrecovered panic in any goroutine terminates the whole program,
 			// and Build parses a raw map that came from an external source. This
@@ -82,6 +88,12 @@ func RunAll(ctx context.Context, nodes []client.Node, vendorBase interfaces.Vend
 	}
 
 	wg.Wait()
+	if ctx.Err() != nil {
+		return nil
+	}
 	runECHComparisons(ctx, nodes, results, cfg.ECHMaxCandidates, cfg.PingTimeoutMS, productionECH(vendorBase))
+	if ctx.Err() != nil {
+		return nil
+	}
 	return results
 }

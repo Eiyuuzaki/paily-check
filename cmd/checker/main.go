@@ -6,14 +6,14 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"flag"
+	"fmt"
 	"io"
 	"log"
-	"os"
 	"os/signal"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -32,6 +32,7 @@ const (
 	getNodesRetryDelay    = time.Second
 	postResultsRetryCount = 10
 	postResultsRetryDelay = time.Second
+	shutdownGrace         = 60 * time.Second
 )
 
 // cycleTimeout bounds one cycle. Healthy cycles finish well inside it; a wedged
@@ -48,27 +49,89 @@ const defaultCycleTimeout = 45 * time.Minute
 // urgent poll that arrives mid-cycle is remembered instead of dropped: the
 // finishing cycle drains it as one follow-up round.
 type cycleGate struct {
-	running        atomic.Int32
-	urgentDeferred atomic.Bool
+	mu             sync.Mutex
+	running        bool
+	urgentDeferred bool
 }
 
 func (g *cycleGate) acquire(urgent bool) bool {
-	if g.running.CompareAndSwap(0, 1) {
-		return true
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.running {
+		g.urgentDeferred = g.urgentDeferred || urgent
+		return false
 	}
-	if urgent {
-		g.urgentDeferred.Store(true)
+	g.running = true
+	return true
+}
+
+// Hand off the deferred poll in the same critical section as releasing the
+// cycle. A racing poll must either acquire the gate or be seen by this release.
+func (g *cycleGate) release() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	deferred := g.urgentDeferred
+	g.running, g.urgentDeferred = false, false
+	return deferred
+}
+
+func (g *cycleGate) run(ctx context.Context, urgent bool, pending func(context.Context) (int, error), cycle func(bool)) {
+	for ctx.Err() == nil {
+		if !g.acquire(urgent) {
+			if urgent {
+				log.Printf("checker: cycle already running, urgent recheck deferred to cycle end")
+			} else {
+				log.Printf("checker: cycle already running, skipping trigger")
+			}
+			return
+		}
+		if ctx.Err() == nil {
+			cycle(urgent)
+		}
+		if !g.release() || ctx.Err() != nil {
+			return
+		}
+		n, err := pending(ctx)
+		if err != nil {
+			log.Printf("checker: urgent drain poll failed: %v", err)
+			return
+		}
+		if n == 0 {
+			return
+		}
+		log.Printf("checker: running deferred urgent recheck for %d node(s)", n)
+		urgent = true
+	}
+}
+
+// The initial attempt and every retry share the service lifetime, including
+// the wait between attempts. A cancelled fetch must not start a new pipeline.
+func retry(ctx context.Context, name string, retries int, delay time.Duration, request func() error) bool {
+	for attempt := 0; ctx.Err() == nil; attempt++ {
+		err := request()
+		if err == nil {
+			return ctx.Err() == nil
+		}
+		if ctx.Err() != nil {
+			return false
+		}
+		if !client.Retryable(err) {
+			log.Printf("checker: %s rejected: %v", name, err)
+			return false
+		}
+		if attempt == retries {
+			log.Printf("checker: %s failed after %d retries: %v", name, retries, err)
+			return false
+		}
+		log.Printf("checker: %s failed (attempt %d/%d): %v", name, attempt+1, retries+1, err)
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(delay):
+		}
 	}
 	return false
 }
-
-func (g *cycleGate) release() { g.running.Store(0) }
-
-func (g *cycleGate) takeDeferredUrgent() bool {
-	return g.urgentDeferred.Swap(false)
-}
-
-func (g *cycleGate) isRunning() bool { return g.running.Load() != 0 }
 
 // cycleTimeoutOf resolves the configured bound, falling back to the default.
 func cycleTimeoutOf(cfg *config.Config) time.Duration {
@@ -94,16 +157,94 @@ func main() {
 	if err != nil {
 		log.Fatalf("checker: create client: %v", err)
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 	v := vendor.New()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	var gate cycleGate
+	cycle := func(urgent bool) {
+		// One deadline for both sentinels, transport retries and all measurements.
+		budget := cycleTimeoutOf(cfg)
+		ctx, cancel := context.WithTimeout(ctx, budget)
+		defer cancel()
+		defer func() {
+			if ctx.Err() == context.DeadlineExceeded {
+				log.Printf("checker: cycle exceeded %s", budget)
+			}
+		}()
+		checker.ResetSentinel()
+		if err := checker.CheckSentinel(ctx); err != nil {
+			if ctx.Err() == nil {
+				log.Printf("checker: sentinel says local network down, skipping cycle: %v", err)
+			}
+			return
+		}
 
-	// shutdownGrace bounds how long SIGTERM waits for the in-flight cycle to unwind.
-	// A full cycle takes 17-29 minutes on this deployment, so waiting for it to
-	// finish is not an option: docker kills the container 10s after SIGTERM by
-	// default. Cancelling stops new nodes from starting (worker.RunNodes returns
-	// early from sem.Acquire), so only the nodes already in flight have to finish.
-	const shutdownGrace = 60 * time.Second
+		// A lost claim response and a lost commit response must use the same key.
+		var id [16]byte
+		rand.Read(id[:])
+		id[6] = id[6]&0x0f | 0x40
+		id[8] = id[8]&0x3f | 0x80
+		runID := fmt.Sprintf("%x-%x-%x-%x-%x", id[:4], id[4:6], id[6:8], id[8:10], id[10:])
+		get := cl.GetNodes
+		if urgent {
+			get = func(ctx context.Context) ([]client.Node, error) {
+				return cl.GetUrgentNodes(ctx, runID, int(budget/time.Minute))
+			}
+		}
+		var nodes []client.Node
+		if !retry(ctx, "GetNodes", getNodesRetryCount, getNodesRetryDelay, func() error {
+			var err error
+			nodes, err = get(ctx)
+			return err
+		}) {
+			return
+		}
+		if len(nodes) == 0 {
+			log.Printf("checker: no nodes returned, skipping cycle")
+			return
+		}
+		log.Printf("checker: starting pipeline for %d nodes", len(nodes))
+
+		results := checker.Run(ctx, nodes, v, cfg)
+		if ctx.Err() != nil {
+			log.Printf("checker: discarded %d partial results", len(results))
+			return
+		}
+		if len(results) == 0 {
+			log.Printf("checker: no observations to report, skipping submission")
+			return
+		}
+
+		// Sentinel re-check before posting: an outage that started mid-cycle
+		// poisons every result collected after it - discard instead of posting.
+		if err := checker.DiscardSentinel(ctx); err != nil {
+			log.Printf("checker: sentinel failed after pipeline, discarding %d results: %v", len(results), err)
+			return
+		}
+
+		if retry(ctx, "PostResults", postResultsRetryCount, postResultsRetryDelay, func() error {
+			return cl.PostResults(ctx, runID, urgent, results)
+		}) {
+			log.Printf("checker: cycle complete, posted %d results", len(results))
+		}
+	}
+	runOnce := func(urgent bool) { gate.run(ctx, urgent, cl.UrgentPending, cycle) }
+	if err := runSchedule(ctx, cfg, cl, runOnce, shutdownGrace); err != nil {
+		log.Fatal(err)
+	}
+}
+
+// Track the producers of cycles, not just the gate: the gate is momentarily
+// free during a deferred poll, and the first cycle runs before cron starts.
+func runSchedule(ctx context.Context, cfg *config.Config, cl *client.Client, runOnce func(bool), grace time.Duration) error {
+	c := cron.New(cron.WithSeconds())
+	if _, err := c.AddFunc(cfg.Schedule.Cron, func() { runOnce(false) }); err != nil {
+		return fmt.Errorf("checker: invalid cron expression: %w", err)
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+	log.Printf("checker: scheduled with cron %q", cfg.Schedule.Cron)
 
 	var background sync.WaitGroup
 	if strings.EqualFold(cfg.Deep.Geo.Mode, "mmdb") && cfg.Deep.Geo.MmdbPath != "" {
@@ -114,124 +255,6 @@ func main() {
 			updater.Start(ctx)
 		}()
 		log.Printf("checker: geo mmdb updater enabled for %s", cfg.Deep.Geo.MmdbPath)
-	}
-
-	// gate serializes cycles and remembers an urgent poll that arrives
-	// mid-cycle, so it runs as a follow-up instead of waiting for the next
-	// cron tick. Concurrent cron triggers are still skipped.
-	gate := &cycleGate{}
-
-	// runOnce encapsulates a single check cycle. It is a variable so the
-	// follow-up drain below can call it after the current cycle releases the
-	// gate; a deferred urgent poll must not recurse while the gate is held.
-	var runOnce func(urgent bool) bool
-	runOnce = func(urgent bool) bool {
-		if !gate.acquire(urgent) {
-			if urgent {
-				log.Printf("checker: cycle already running, urgent recheck deferred to cycle end")
-			} else {
-				log.Printf("checker: cycle already running, skipping trigger")
-			}
-			return false
-		}
-		defer func() {
-			gate.release()
-			// Drain at most one deferred urgent round here: if another poll
-			// arrives during that follow-up, its own release drains the next
-			// one. Checking the queue again at drain time keeps this from
-			// launching an empty round when the queue was already consumed.
-			if gate.takeDeferredUrgent() {
-				if pending, err := cl.UrgentPending(); err != nil {
-					log.Printf("checker: urgent drain poll failed: %v", err)
-				} else if pending > 0 {
-					log.Printf("checker: running deferred urgent recheck for %d node(s)", pending)
-					runOnce(true)
-				}
-			}
-		}()
-
-		// Sentinel: skip the whole cycle when local network is down,
-		// so a router outage cannot produce bogus timeouts that kill alive nodes.
-		checker.ResetSentinel()
-		if err := checker.CheckSentinel(); err != nil {
-			log.Printf("checker: sentinel says local network down, skipping cycle: %v", err)
-			return true
-		}
-
-		var nodes []client.Node
-		var err error
-		for attempt := 0; attempt <= getNodesRetryCount; attempt++ {
-			if urgent {
-				// A queued round must never fall back to the rotation: an empty queue has
-				// to cost nothing, or every poll would launch a full sweep.
-				nodes, err = cl.GetUrgentNodes()
-			} else {
-				nodes, err = cl.GetNodes()
-			}
-			if err == nil {
-				break
-			}
-			if attempt == getNodesRetryCount {
-				log.Printf("checker: GetNodes failed after %d retries: %v", getNodesRetryCount, err)
-				return true
-			}
-			log.Printf("checker: GetNodes failed (attempt %d/%d): %v", attempt+1, getNodesRetryCount+1, err)
-			time.Sleep(getNodesRetryDelay)
-		}
-		if len(nodes) == 0 {
-			log.Printf("checker: no nodes returned, skipping cycle")
-			return true
-		}
-		log.Printf("checker: starting pipeline for %d nodes", len(nodes))
-
-		// ctx, not context.Background(): a cancelled run must stop starting new
-		// nodes so shutdown is bounded. Background() detached the cycle from the
-		// signal handler entirely, which is why SIGTERM could not interrupt it.
-		//
-		// Bounded by cycleTimeout on top of that. A cycle that wedges used to sit
-		// silently forever: on 2026-12-05 one hung after "cycle complete" at 01:11
-		// with the process still running at 0.01% CPU, produced no Cloudflare
-		// traffic for twelve hours, and nothing detected it — the container was Up
-		// and RestartCount was 0, so no restart policy could have helped either.
-		// The longest healthy cycle on record is 2529 nodes in ~1.5h.
-		cycleTimeout := cycleTimeoutOf(cfg)
-		cycleCtx, cycleCancel := context.WithTimeout(ctx, cycleTimeout)
-		results := checker.Run(cycleCtx, nodes, v, cfg)
-		cycleCancel()
-		if cycleCtx.Err() == context.DeadlineExceeded {
-			log.Printf("checker: cycle exceeded %s and was cancelled; discarding %d partial results", cycleTimeout, len(results))
-			return true
-		}
-
-		// A cancelled run covers only the nodes it reached. Posting it would tell
-		// core that every unvisited node kept its previous state, and the next
-		// cycle would then blend two different rounds. Discard instead.
-		if ctx.Err() != nil {
-			log.Printf("checker: shutdown during pipeline, discarding %d partial results", len(results))
-			return true
-		}
-
-		// Sentinel re-check before posting: an outage that started mid-cycle
-		// poisons every result collected after it - discard instead of posting.
-		if err := checker.DiscardSentinel(); err != nil {
-			log.Printf("checker: sentinel failed after pipeline, discarding %d results: %v", len(results), err)
-			return true
-		}
-
-		for attempt := 0; attempt <= postResultsRetryCount; attempt++ {
-			err = cl.PostResults(results)
-			if err == nil {
-				break
-			}
-			if attempt == postResultsRetryCount {
-				log.Printf("checker: PostResults failed after %d retries: %v", postResultsRetryCount, err)
-				return true
-			}
-			log.Printf("checker: PostResults failed (attempt %d/%d): %v", attempt+1, postResultsRetryCount+1, err)
-			time.Sleep(postResultsRetryDelay)
-		}
-		log.Printf("checker: cycle complete, posted %d results", len(results))
-		return true
 	}
 
 	// Poll paily-core for an operator-queued recheck.
@@ -248,7 +271,9 @@ func main() {
 	if cfg.Schedule.UrgentPollSeconds > 0 {
 		interval := time.Duration(cfg.Schedule.UrgentPollSeconds) * time.Second
 		log.Printf("checker: polling for urgent rechecks every %s", interval)
+		background.Add(1)
 		go func() {
+			defer background.Done()
 			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
 			for {
@@ -256,7 +281,10 @@ func main() {
 				case <-ctx.Done():
 					return
 				case <-ticker.C:
-					pending, err := cl.UrgentPending()
+					pending, err := cl.UrgentPending(ctx)
+					if ctx.Err() != nil {
+						return
+					}
 					if err != nil {
 						// A failed poll must not end the loop: the cron still runs and
 						// the next tick retries.
@@ -274,45 +302,32 @@ func main() {
 			}
 		}()
 	}
-	// Validate the cron expression before starting anything.
-	c := cron.New(cron.WithSeconds())
-	_, err = c.AddFunc(cfg.Schedule.Cron, func() { runOnce(false) })
-	if err != nil {
-		log.Fatalf("checker: invalid cron expression %q: %v", cfg.Schedule.Cron, err)
-	}
-	log.Printf("checker: scheduled with cron %q", cfg.Schedule.Cron)
 
-	// Run immediately on startup, then hand off to the cron scheduler.
-	log.Printf("checker: running initial cycle")
-	runOnce(false)
+	background.Add(1)
+	go func() {
+		defer background.Done()
+		log.Printf("checker: running initial cycle")
+		runOnce(false)
+		if ctx.Err() != nil {
+			return
+		}
+		c.Start()
+		<-ctx.Done()
+		<-c.Stop().Done() // also wait for any cron callback already dispatched
+	}()
 
-	c.Start()
-	defer c.Stop()
-
-	// Block until SIGINT / SIGTERM.
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-	<-quit
+	<-ctx.Done()
 	log.Printf("checker: shutting down")
-	// Stop the scheduler first so no new cycle starts, then cancel to unwind the
-	// current one.
-	c.Stop()
-	cancel()
-
-	// Poll the gate rather than waiting on a WaitGroup: runOnce may still be
-	// entering when this runs, and a positive Add that races with Wait is a data
-	// race the docs forbid. The gate is held for the whole cycle (acquire at
-	// entry, release on exit), so it doubles as the barrier.
-	deadline := time.Now().Add(shutdownGrace)
-	for gate.isRunning() && time.Now().Before(deadline) {
-		time.Sleep(100 * time.Millisecond)
+	done := make(chan struct{})
+	go func() {
+		background.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		log.Printf("checker: shutdown complete")
+		return nil
+	case <-time.After(grace):
+		return fmt.Errorf("checker: shutdown grace %s elapsed with work still running", grace)
 	}
-	if !gate.isRunning() {
-		log.Printf("checker: in-flight cycle finished, exiting cleanly")
-	} else {
-		// Bounded on purpose: a wedged pipeline must not hold the container open
-		// until docker SIGKILLs it with no explanation in the log.
-		log.Printf("checker: grace %s elapsed with a cycle still running, exiting anyway", shutdownGrace)
-	}
-	background.Wait()
 }

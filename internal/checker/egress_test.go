@@ -1,6 +1,7 @@
 package checker
 
 import (
+	"context"
 	"testing"
 
 	"github.com/openpaily/paily-check/internal/client"
@@ -98,11 +99,24 @@ func TestSkipUnreachableFamily(t *testing.T) {
 	}
 }
 
-// The guard must fail closed only when a whole family is gone. probeEgress is
-// not unit tested: it dials real networks, and a unit test that depends on the
-// host's uplink reports the machine, not the code.
+func TestCancelledGuardsDoNotReportAnOutage(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	ResetSentinel()
+	defer ResetSentinel()
+	if CheckSentinel(ctx) != context.Canceled || DiscardSentinel(ctx) != context.Canceled {
+		t.Fatal("shutdown should return cancellation, not an outage verdict")
+	}
+	if sentinelVerdict.Load() != sentinelStateUnknown {
+		t.Fatal("shutdown cached an outage verdict")
+	}
+	if probeEgress(ctx) != (egressState{}) {
+		t.Fatal("cancelled baseline check reported connectivity")
+	}
+}
+
 func TestAnyReachableFalseOnGarbageTargets(t *testing.T) {
-	if anyReachable([]string{"127.0.0.1:1", "127.0.0.1:2"}) {
+	if anyReachable(context.Background(), []string{"127.0.0.1:1", "127.0.0.1:2"}) {
 		t.Fatalf("expected unreachable for closed local ports")
 	}
 }

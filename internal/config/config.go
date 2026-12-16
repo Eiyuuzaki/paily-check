@@ -6,6 +6,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -236,6 +237,13 @@ func Load(path string) (*Config, error) {
 	}
 
 	applyEnv(cfg)
+	const maxDuration = time.Duration(1<<63 - 1)
+	if int64(cfg.Schedule.UrgentPollSeconds) > int64(maxDuration/time.Second) || int64(cfg.Schedule.CycleTimeoutMinutes) > int64(maxDuration/time.Minute) {
+		return nil, fmt.Errorf("config: schedule duration exceeds the supported range")
+	}
+	if cfg.Schedule.UrgentPollSeconds > 0 && cfg.Schedule.CycleTimeoutMinutes > 1440 {
+		return nil, fmt.Errorf("config: urgent checks require cycle_timeout_minutes <= 1440")
+	}
 	warnMissingSecret(cfg)
 	warnUnreachableRescue(cfg)
 	return cfg, nil

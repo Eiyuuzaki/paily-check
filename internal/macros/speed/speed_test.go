@@ -2,8 +2,41 @@ package speed
 
 import (
 	"context"
+	"errors"
+	"net"
 	"testing"
+	"time"
+
+	"github.com/openpaily/paily-check/internal/interfaces"
 )
+
+type cancellingVendor struct {
+	interfaces.Vendor
+	cancel context.CancelFunc
+}
+
+func (v cancellingVendor) Status() interfaces.VendorStatus { return interfaces.VStatusOperational }
+func (v cancellingVendor) DialTCP(context.Context, string, interfaces.RequestOptionsNetwork) (net.Conn, error) {
+	v.cancel()
+	return nil, errors.New("measurement interrupted")
+}
+
+func TestSpeedCancellationEndsSampling(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan int, 1)
+	go func() {
+		done <- Test(ctx, cancellingVendor{cancel: cancel}, SpeedConfig{URL: "https://example.invalid/", DurationS: 30})
+	}()
+	select {
+	case result := <-done:
+		if ctx.Err() != context.Canceled || result != 0 {
+			t.Fatal("interrupted sampling must not report a speed")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("sampling ignored cancellation")
+	}
+}
 
 // The reported speed must be the average over the whole test window, not the
 // average of the seconds that happened to carry data. A node that stalls and

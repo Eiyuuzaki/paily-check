@@ -30,7 +30,7 @@ import (
 //
 // Each check result is merged into the final []client.CheckResult slice.
 func Run(ctx context.Context, nodes []client.Node, v interfaces.Vendor, cfg *config.Config) []client.CheckResult {
-	return run(ctx, nodes, v, cfg, initial.RunAll)
+	return run(ctx, nodes, v, cfg, probeEgress(ctx), initial.RunAll)
 }
 
 // logProbeCost reports how many outbound dials one phase actually spent.
@@ -53,7 +53,10 @@ func logProbeCost(stage string, before int64, nodeCount int) {
 
 type initialRunner func(context.Context, []client.Node, interfaces.Vendor, *config.InitialConfig, *progress.Tracker) []client.CheckResult
 
-func run(ctx context.Context, nodes []client.Node, v interfaces.Vendor, cfg *config.Config, runInitial initialRunner) []client.CheckResult {
+func run(ctx context.Context, nodes []client.Node, v interfaces.Vendor, cfg *config.Config, egress egressState, runInitial initialRunner) []client.CheckResult {
+	if ctx.Err() != nil {
+		return nil
+	}
 	total := len(nodes)
 
 	// ------------------------------------------------------------------
@@ -73,9 +76,10 @@ func run(ctx context.Context, nodes []client.Node, v interfaces.Vendor, cfg *con
 	// hold back the nodes an unreachable family would otherwise fail. Node-level
 	// judgement cannot make that call: a dead node and a dead uplink are the same
 	// observation from inside the pipeline.
-	if egress := probeEgress(); !egress.V4 || !egress.V6 {
+	if !egress.V4 || !egress.V6 {
 		before := total
-		nodes, skipped := skipUnreachableFamily(nodes, egress)
+		var skipped int
+		nodes, skipped = skipUnreachableFamily(nodes, egress)
 		logEgress(egress, before, len(nodes), skipped)
 		total = len(nodes)
 		if total == 0 {
@@ -91,6 +95,9 @@ func run(ctx context.Context, nodes []client.Node, v interfaces.Vendor, cfg *con
 	tracker.Start("Initial Ping", total)
 	initialResults := runInitial(ctx, nodes, v, &cfg.Initial, tracker)
 	tracker.Done()
+	if ctx.Err() != nil {
+		return nil
+	}
 	initialDuration := time.Since(t0)
 	logProbeCost("initial", costBefore, total)
 
@@ -129,6 +136,9 @@ func run(ctx context.Context, nodes []client.Node, v interfaces.Vendor, cfg *con
 	tracker.Start("Deep Ping", alive)
 	pingResults := deep.RunPing(ctx, aliveNodes, v, &cfg.Deep.Ping, tracker)
 	tracker.Done()
+	if ctx.Err() != nil {
+		return nil
+	}
 	logProbeCost("deep_ping", costBefore, alive)
 	logMetrics("Detailed latency", fmt.Sprintf("total=%d", alive), time.Since(t0), alive)
 
@@ -147,6 +157,7 @@ func run(ctx context.Context, nodes []client.Node, v interfaces.Vendor, cfg *con
 				if r, ok := resultByID[node.ID]; ok {
 					r.Initial.LatencyMS = -1
 					r.Initial.FailReason = "deep_timeout"
+					r.CheckedAt = pr.CheckedAt
 				}
 				filtered++
 			} else {
@@ -167,11 +178,14 @@ func run(ctx context.Context, nodes []client.Node, v interfaces.Vendor, cfg *con
 	costBefore = vendor.Dials()
 	tracker.Start("Geo Detection", alive)
 	geoResults := deep.RunGeo(ctx, aliveNodes, v, &cfg.Deep.Geo, tracker)
+	tracker.Done()
+	if ctx.Err() != nil {
+		return nil
+	}
 	geoRegions := make(map[string]string, len(geoResults))
 	for nodeID, result := range geoResults {
 		geoRegions[nodeID] = result.Region
 	}
-	tracker.Done()
 	logProbeCost("geo", costBefore, alive)
 	logMetrics("Geo detection", fmt.Sprintf("total=%d", alive), time.Since(t0), alive)
 
@@ -187,6 +201,9 @@ func run(ctx context.Context, nodes []client.Node, v interfaces.Vendor, cfg *con
 	tracker.Start("Script Check", len(scriptNodes))
 	scriptResults := deep.RunScript(ctx, scriptNodes, v, scripts, &cfg.Deep.Script, tracker)
 	tracker.Done()
+	if ctx.Err() != nil {
+		return nil
+	}
 	logProbeCost("scripts", costBefore, len(scriptNodes))
 	logMetrics("Script checks", fmt.Sprintf("total=%d", len(scriptNodes)), time.Since(t0), len(scriptNodes))
 
@@ -208,6 +225,9 @@ func run(ctx context.Context, nodes []client.Node, v interfaces.Vendor, cfg *con
 			tracker.Start("Speed Test", len(speedTargets))
 			speedResults = deep.RunSpeed(ctx, speedTargets, v, &cfg.Deep.Speed, tracker)
 			tracker.Done()
+			if ctx.Err() != nil {
+				return nil
+			}
 			logProbeCost("speed", costBefore, len(speedTargets))
 			logMetrics("Speed test", fmt.Sprintf("total=%d due=%d", alive, len(speedTargets)), time.Since(t0), len(speedTargets))
 		}
@@ -239,6 +259,9 @@ func run(ctx context.Context, nodes []client.Node, v interfaces.Vendor, cfg *con
 			Attempts:    cfg.Deep.Path.Attempts,
 		})
 		tracker.Done()
+		if ctx.Err() != nil {
+			return nil
+		}
 		logProbeCost("path", costBefore, alive)
 		failed := 0
 		for _, pr := range pathResults {
@@ -261,10 +284,12 @@ func run(ctx context.Context, nodes []client.Node, v interfaces.Vendor, cfg *con
 		}
 
 		// Use a distinct name to avoid shadowing the deep checker package import.
-		dr := &client.DeepResult{}
+		// A skipped deep worker has no latency measurement, not a perfect 0 ms.
+		dr := &client.DeepResult{AvgLatencyMS: -1, JitterMS: -1}
 
 		if pr, ok := pingResults[node.ID]; ok {
 			dr.AvgLatencyMS = pr.LatencyMS
+			r.CheckedAt = pr.CheckedAt // final latency verdict, not the end of the entire batch
 			dr.JitterMS = pr.JitterMS
 			// Reliability metadata: separates success-rate from timeout-penalized
 			// average so scoring can rank dual-peak nodes fairly.

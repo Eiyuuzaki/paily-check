@@ -163,6 +163,7 @@ func assessECH(ctx context.Context, node client.Node, r *client.CheckResult, hos
 				evidence.PlainSuccess++
 				evidence.Decision = client.ECHPlain
 				r.Initial = client.InitialResult{LatencyMS: latency}
+				r.CheckedAt = time.Now().UTC()
 				return
 			}
 			if !dialFailure {
@@ -191,5 +192,6 @@ func assessECH(ctx context.Context, node client.Node, r *client.CheckResult, hos
 		evidence.CheckedAt = time.Now().UTC().Truncate(time.Second)
 		r.ProbeRaw = enabled
 		r.Initial = client.InitialResult{LatencyMS: echLatency / 2}
+		r.CheckedAt = time.Now().UTC()
 	}
 }

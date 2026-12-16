@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -59,11 +61,12 @@ type DeepResult struct {
 // CheckResult is one entry in the POST /api/v1/check/results payload.
 // Deep is omitted when the node failed the initial latency check.
 type CheckResult struct {
-	NodeID   string                 `json:"node_id"`
-	Initial  InitialResult          `json:"initial"`
-	Deep     *DeepResult            `json:"deep,omitempty"`
-	ECH      *ECHAssessment         `json:"-"`
-	ProbeRaw map[string]interface{} `json:"-"`
+	CheckedAt time.Time              `json:"checked_at,omitzero"`
+	NodeID    string                 `json:"node_id"`
+	Initial   InitialResult          `json:"initial"`
+	Deep      *DeepResult            `json:"deep,omitempty"`
+	ECH       *ECHAssessment         `json:"-"`
+	ProbeRaw  map[string]interface{} `json:"-"`
 }
 
 // ---------------------------------------------------------------------------
@@ -100,7 +103,8 @@ func New(baseURL, secret string) (*Client, error) {
 		baseURL: parsed.String(),
 		secret:  secret,
 		http: &http.Client{
-			Timeout: apiBodyTimeout,
+			Timeout:       apiBodyTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 	}, nil
 }
@@ -118,19 +122,18 @@ func (c *Client) endpoint(parts ...string) (string, error) {
 // The queue exists so adding a node or a source does not have to wait for the
 // cron tick (nor restart this process, which would re-probe the whole rotation).
 // Returning only a count keeps this cheap enough to poll every minute.
-func (c *Client) UrgentPending() (int, error) {
+func (c *Client) UrgentPending(ctx context.Context) (int, error) {
 	endpoint, err := c.endpoint("api", "v1", "check", "pending")
 	if err != nil {
 		return 0, err
 	}
-	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return 0, fmt.Errorf("client: build request: %w", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+c.secret)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	req = req.WithContext(ctx)
 
 	resp, err := c.http.Do(req)
 	if err != nil {
@@ -138,23 +141,25 @@ func (c *Client) UrgentPending() (int, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
-		return 0, fmt.Errorf("client: GET /api/v1/check/pending status %d: %s", resp.StatusCode, body)
+		return 0, statusError(resp.StatusCode)
 	}
 	var out struct {
-		Pending int `json:"pending"`
+		Pending *int `json:"pending"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return 0, fmt.Errorf("client: decode pending: %w", err)
 	}
-	return out.Pending, nil
+	if out.Pending == nil || *out.Pending < 0 {
+		return 0, fmt.Errorf("client: invalid pending count")
+	}
+	return *out.Pending, nil
 }
 
 // GetNodes fetches all node metadata from paily-core.
 // On HTTP or parse error the error is returned and the caller should retry
 // on the next cron tick.
-func (c *Client) GetNodes() ([]Node, error) {
-	return c.getNodes("")
+func (c *Client) GetNodes(ctx context.Context) ([]Node, error) {
+	return c.getNodes(ctx, "", 0)
 }
 
 // GetUrgentNodes fetches only the operator-queued nodes.
@@ -163,27 +168,30 @@ func (c *Client) GetNodes() ([]Node, error) {
 // queueing one node into the scheduled round produced a 484-node sweep for a
 // single answer. The rotation occupies the first stretch of each two-hour window
 // and leaves the rest idle; the queued round runs there.
-func (c *Client) GetUrgentNodes() ([]Node, error) {
-	return c.getNodes("?mode=urgent")
+func (c *Client) GetUrgentNodes(ctx context.Context, runID string, minutes int) ([]Node, error) {
+	if runID == "" || minutes < 1 || minutes > 1440 {
+		return nil, permanent("invalid urgent lease")
+	}
+	return c.getNodes(ctx, runID, minutes)
 }
 
-func (c *Client) getNodes(query string) ([]Node, error) {
+func (c *Client) getNodes(ctx context.Context, runID string, minutes int) ([]Node, error) {
 	endpoint, err := c.endpoint("api", "v1", "check", "nodes")
-	if err == nil && query != "" {
-		endpoint += query
+	if err == nil && runID != "" {
+		endpoint += "?mode=urgent"
 	}
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, fmt.Errorf("client: build request: %w", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+c.secret)
-	ctx, cancel := context.WithTimeout(context.Background(), apiBodyTimeout)
-	defer cancel()
-	req = req.WithContext(ctx)
-
+	if runID != "" {
+		req.Header.Set("X-Check-Run-Id", runID)
+		req.Header.Set("X-Check-Lease-Minutes", strconv.Itoa(minutes))
+	}
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("client: GET /api/v1/check/nodes: %w", err)
@@ -191,13 +199,15 @@ func (c *Client) getNodes(query string) ([]Node, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, fmt.Errorf("client: GET /api/v1/check/nodes status %d: %s", resp.StatusCode, body)
+		return nil, statusError(resp.StatusCode)
 	}
 
 	var out checkNodesResponse
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, fmt.Errorf("client: decode nodes: %w", err)
+		if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+			return nil, err
+		}
+		return nil, permanent("invalid node response")
 	}
 	// ECH injection is deliberately absent from this path (2026-11-15 A/B probe):
 	// same node, same minute — a plaintext SNI handshake succeeded (2988ms) while
@@ -210,31 +220,37 @@ func (c *Client) getNodes(query string) ([]Node, error) {
 	// injection against a domain whose HTTPS record carries no ech= value is a
 	// hard dial failure in mihomo that marked healthy non-CF nodes dead with a
 	// misleading "dns" fail_reason (AGENTS.md 2026-11-12).
+	if out.Nodes == nil {
+		return nil, permanent("missing nodes list")
+	}
+	if runID != "" && len(out.Nodes) > 0 && resp.Header.Get("X-Check-Run-Id") != runID {
+		return nil, permanent("missing or mismatched urgent lease confirmation")
+	}
 	return out.Nodes, nil
 }
 
-// PostResults uploads all check results to paily-core.
-// Non-2xx responses are returned to the caller for retry handling.
-func (c *Client) PostResults(results []CheckResult) error {
+// PostResults uses the same round ID on every transport retry.
+func (c *Client) PostResults(ctx context.Context, runID string, urgent bool, results []CheckResult) error {
 	payload := checkResultsRequest{Results: results}
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return fmt.Errorf("client: marshal results: %w", err)
+		return permanent("invalid measurement payload")
 	}
 
 	endpoint, err := c.endpoint("api", "v1", "check", "results")
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("client: build request: %w", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+c.secret)
 	req.Header.Set("Content-Type", "application/json")
-	ctx, cancel := context.WithTimeout(context.Background(), apiBodyTimeout)
-	defer cancel()
-	req = req.WithContext(ctx)
+	req.Header.Set("X-Check-Run-Id", runID)
+	if urgent {
+		req.Header.Set("X-Check-Urgent", "1")
+	}
 
 	resp, err := c.http.Do(req)
 	if err != nil {
@@ -242,9 +258,8 @@ func (c *Client) PostResults(results []CheckResult) error {
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body2, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("client: POST /api/v1/check/results status %d: %s", resp.StatusCode, body2)
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
+		return statusError(resp.StatusCode)
 	}
 	return nil
 }

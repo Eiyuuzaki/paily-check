@@ -29,7 +29,7 @@ type SpeedConfig struct {
 // download speed in kbps.
 // Returns 0 on failure.
 func Test(ctx context.Context, v interfaces.Vendor, cfg SpeedConfig) int {
-	if v == nil || v.Status() == interfaces.VStatusNotReady {
+	if ctx.Err() != nil || v == nil || v.Status() == interfaces.VStatusNotReady {
 		return 0
 	}
 	url := cfg.URL
@@ -56,9 +56,11 @@ func Test(ctx context.Context, v interfaces.Vendor, cfg SpeedConfig) int {
 
 	// Start each download goroutine.
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(dur+2)*time.Second)
-	defer cancel()
-
 	var initWG sync.WaitGroup
+	defer func() {
+		cancel()
+		initWG.Wait()
+	}()
 	for i := 0; i < threads; i++ {
 		i := i
 		initWG.Add(1)
@@ -68,19 +70,27 @@ func Test(ctx context.Context, v interfaces.Vendor, cfg SpeedConfig) int {
 		}()
 	}
 	// Let goroutines start before sampling (give them 200 ms to connect).
-	time.Sleep(200 * time.Millisecond)
+	select {
+	case <-ctx.Done():
+		return 0
+	case <-time.After(200 * time.Millisecond):
+	}
 
 	// Sample each second.
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
 	for t := 0; t < dur; t++ {
-		time.Sleep(time.Second)
+		select {
+		case <-ctx.Done():
+			return 0
+		case <-ticker.C:
+		}
 		var b uint64
 		for _, c := range counters {
 			b += c.take()
 		}
 		buckets[t] = b
 	}
-	cancel()
-	initWG.Wait()
 
 	// Average over the whole test window, not only the seconds that carried
 	// data. Dividing by the count of non-zero seconds reports a burst as if it

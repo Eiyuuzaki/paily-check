@@ -4,6 +4,7 @@ package deep
 
 import (
 	"context"
+	"time"
 
 	"github.com/openpaily/paily-check/internal/checker/probeurl"
 	"github.com/openpaily/paily-check/internal/checker/progress"
@@ -20,11 +21,13 @@ func RunPing(ctx context.Context, nodes []client.Node, vendorBase interfaces.Ven
 	return worker.RunNodes(ctx, nodes, cfg.Concurrency, func(ctx context.Context, node client.Node) pingMacro.PingResult {
 		defer tracker.Inc()
 		v := vendorBase.Build(node.DialRaw())
-		return pingMacro.Ping(ctx, v, pingMacro.PingConfig{
+		result := pingMacro.Ping(ctx, v, pingMacro.PingConfig{
 			URLs:        probeurl.Targets(node, cfg.PingURL),
 			Avg:         cfg.Avg,
 			TimeoutMS:   cfg.TimeoutMS,
 			SampleGapMS: cfg.GapMS,
 		})
+		result.CheckedAt = time.Now().UTC()
+		return result
 	})
 }

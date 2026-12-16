@@ -44,6 +44,7 @@ type PingConfig struct {
 
 // PingResult is the outcome of Ping().
 type PingResult struct {
+	CheckedAt time.Time
 	LatencyMS int // -1 = all attempts timed out
 	JitterMS  int // population stddev over N samples (0 for initial pass if not needed)
 	// Success/Total expose per-node ping reliability so downstream can

@@ -1,6 +1,7 @@
 package checker
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"sync/atomic"
@@ -43,14 +44,20 @@ func ResetSentinel() {
 // CheckSentinel reports whether the local network can reach out.
 // Results are cached per cycle: pass once = pass for the cycle,
 // fail once = fail for the cycle (conservative: no mid-cycle recovery).
-func CheckSentinel() error {
+func CheckSentinel(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	switch sentinelVerdict.Load() {
 	case sentinelStateOK:
 		return nil
 	case sentinelStateDown:
 		return fmt.Errorf("local network down (cached verdict)")
 	}
-	err := probeSentinel()
+	err := probeSentinel(ctx)
+	if ctx.Err() != nil {
+		return ctx.Err() // cancellation is not an outage; do not cache it
+	}
 	if err == nil {
 		sentinelVerdict.Store(sentinelStateOK)
 	} else {
@@ -62,12 +69,15 @@ func CheckSentinel() error {
 // probeSentinel always performs the actual HTTP probes. It is separate from
 // CheckSentinel because the cycle-end guard must not reuse the cycle-start
 // cache: a router can fail while node checks are already running.
-func probeSentinel() error {
+func probeSentinel(ctx context.Context) error {
 	domesticOK, intlOK := false, false
 	var lastErr error
 	for i, target := range sentinelTargets {
 		client := &http.Client{Timeout: sentinelTimeout}
-		req, err := http.NewRequest(http.MethodGet, target, nil)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 		if err != nil {
 			lastErr = err
 			continue
@@ -88,6 +98,9 @@ func probeSentinel() error {
 			intlOK = true
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if domesticOK || intlOK {
 		return nil
 	}
@@ -100,8 +113,8 @@ func probeSentinel() error {
 // DiscardSentinel is checked right before posting results: if the local
 // network went down mid-cycle, results would be contaminated garbage and
 // must not be posted.
-func DiscardSentinel() error {
+func DiscardSentinel(ctx context.Context) error {
 	// Always probe again: this guard exists to catch an outage that began
 	// while the node checks were running, after the cycle-start verdict was cached.
-	return probeSentinel()
+	return probeSentinel(ctx)
 }

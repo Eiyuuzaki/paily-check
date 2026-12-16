@@ -45,14 +45,16 @@ func RunNodes[R any](
 	var wg sync.WaitGroup
 
 	for _, node := range nodes {
-		node := node
+		if err := sem.Acquire(ctx, 1); err != nil {
+			break
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := sem.Acquire(ctx, 1); err != nil {
+			defer sem.Release(1)
+			if ctx.Err() != nil {
 				return
 			}
-			defer sem.Release(1)
 
 			r, ok := runNode(ctx, node, fn)
 			if !ok {

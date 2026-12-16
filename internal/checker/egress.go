@@ -1,6 +1,7 @@
 package checker
 
 import (
+	"context"
 	"log"
 	"net"
 	"time"
@@ -42,29 +43,22 @@ type egressState struct {
 // The distinction cannot be made per node, because a dead node and a dead
 // uplink look identical from inside; it can only be made once per round, before
 // any node is touched.
-func probeEgress() egressState {
+func probeEgress(ctx context.Context) egressState {
 	return egressState{
-		V4: anyReachable(egressV4Targets),
-		V6: anyReachable(egressV6Targets),
+		V4: anyReachable(ctx, egressV4Targets),
+		V6: anyReachable(ctx, egressV6Targets),
 	}
 }
 
-func anyReachable(targets []string) bool {
-	const (
-		dialTimeout   = 4 * time.Second
-		overallBudget = 6 * time.Second
-	)
-	deadline := time.Now().Add(overallBudget)
+func anyReachable(ctx context.Context, targets []string) bool {
+	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	dialer := net.Dialer{Timeout: 4 * time.Second}
 	for _, t := range targets {
-		left := time.Until(deadline)
-		if left <= 0 {
-			break
+		if ctx.Err() != nil {
+			return false
 		}
-		timeout := dialTimeout
-		if left < timeout {
-			timeout = left
-		}
-		conn, err := net.DialTimeout("tcp", t, timeout)
+		conn, err := dialer.DialContext(ctx, "tcp", t)
 		if err == nil {
 			conn.Close()
 			return true

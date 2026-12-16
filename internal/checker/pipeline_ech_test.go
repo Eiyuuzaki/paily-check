@@ -34,6 +34,23 @@ func (v *captureVendor) DialTCP(context.Context, string, interfaces.RequestOptio
 	return nil, errors.New("fixture: offline")
 }
 
+func TestInitialCancellationDiscardsPartialRound(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	v := &captureVendor{}
+	nodes := []client.Node{{ID: "v6", Server: "2001:db8::1"}, {ID: "v4", Server: "192.0.2.1"}}
+	got := run(ctx, nodes, v, &config.Config{}, egressState{V4: true}, func(_ context.Context, candidates []client.Node, _ interfaces.Vendor, _ *config.InitialConfig, _ *progress.Tracker) []client.CheckResult {
+		if len(candidates) != 1 || candidates[0].ID != "v4" {
+			t.Fatal("initial pass received nodes from an unreachable family")
+		}
+		cancel()
+		return []client.CheckResult{{NodeID: "v4", Initial: client.InitialResult{LatencyMS: 1}}}
+	})
+	if len(got) != 0 || len(v.built) != 0 {
+		t.Fatal("cancelled initial pass produced results or started deep checks")
+	}
+}
+
 func TestDeepUsesSelectedECHDialRaw(t *testing.T) {
 	for _, decision := range []string{client.ECHRequired, client.ECHPlain, "source"} {
 		t.Run(decision, func(t *testing.T) {
@@ -45,7 +62,7 @@ func TestDeepUsesSelectedECHDialRaw(t *testing.T) {
 			cfg := &config.Config{Deep: config.DeepConfig{Speed: config.SpeedConfig{Enabled: true}}}
 			v := &captureVendor{}
 			var initialRaw map[string]any
-			results := run(context.Background(), []client.Node{node}, v, cfg, func(_ context.Context, nodes []client.Node, vendor interfaces.Vendor, _ *config.InitialConfig, _ *progress.Tracker) []client.CheckResult {
+			results := run(context.Background(), []client.Node{node}, v, cfg, egressState{V4: true, V6: true}, func(_ context.Context, nodes []client.Node, vendor interfaces.Vendor, _ *config.InitialConfig, _ *progress.Tracker) []client.CheckResult {
 				initialRaw = nodes[0].DialRaw()
 				res := client.CheckResult{NodeID: node.ID, Initial: client.InitialResult{LatencyMS: 5}}
 				if decision == client.ECHRequired {
