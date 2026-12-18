@@ -1,6 +1,9 @@
 package vendor
 
 import (
+	"bytes"
+	"crypto/ecdh"
+	"encoding/base64"
 	"testing"
 
 	"github.com/metacubex/mihomo/adapter"
@@ -8,12 +11,23 @@ import (
 )
 
 func TestWireGuardTypeStringMismatch(t *testing.T) {
+	// Derive deterministic fixture keys locally; no deployed key material.
+	fixtureKey := func(fill byte) *ecdh.PrivateKey {
+		t.Helper()
+		k, err := ecdh.X25519().NewPrivateKey(bytes.Repeat([]byte{fill}, 32))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	localKey := base64.StdEncoding.EncodeToString(fixtureKey(1).Bytes())
+	peerKey := base64.StdEncoding.EncodeToString(fixtureKey(2).PublicKey().Bytes())
 	raw := map[string]interface{}{
 		"name": "WARP-CF", "type": "wireguard",
-		"server": "engage.cloudflareclient.com", "port": 2408,
-		"private-key": "nHBVqHeEZNF3fliFS2y4mq3zb6djUFxxfP2Zsd8eSzk=",
-		"public-key":  "eYHK3wifnrFz0Q2JaoCHQiWAo/4wqF0IQCZZ/GqjBng=",
-		"ip": "172.16.0.2", "mtu": 1280,
+		"server": "peer.example.invalid", "port": 2408,
+		"private-key": localKey,
+		"public-key":  peerKey,
+		"ip": "192.0.2.1", "mtu": 1280,
 		"allowed-ips": []interface{}{"0.0.0.0/0", "::/0"},
 	}
 	p, err := adapter.ParseProxy(raw)

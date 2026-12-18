@@ -75,7 +75,7 @@ Paily 测活后端（Paily Check）是 Paily Connect 平台的节点测活服务
 ```sh
 cp config.yaml.example config.yaml
 export PAILY_CORE_URL=https://core.example.com
-export PAILY_SERVICE_SECRET=replace-with-a-secret
+export PAILY_SERVICE_SECRET=CHANGE_ME_CHECKER_SECRET
 go run ./cmd/checker --config config.yaml
 ```
 
@@ -99,7 +99,7 @@ Paily 测活后端内置基于脚本的解锁检测能力，不内置具体检�
 
 ```sh
 export PAILY_CORE_URL=https://core.example.com
-export PAILY_SERVICE_SECRET=replace-with-a-secret
+export PAILY_SERVICE_SECRET=CHANGE_ME_CHECKER_SECRET
 docker compose up --build -d
 ```
 

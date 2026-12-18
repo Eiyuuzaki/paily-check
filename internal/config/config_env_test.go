@@ -72,7 +72,7 @@ func TestWarnMissingSecret(t *testing.T) {
 		t.Fatalf("an empty secret must be reported, got %q", out)
 	}
 
-	cfg.Core.Secret = "abc"
+	cfg.Core.Secret = "CHANGE_ME"
 	if out := captureLog(func() { warnMissingSecret(cfg) }); out != "" {
 		t.Fatalf("a configured secret must not warn, got %q", out)
 	}
