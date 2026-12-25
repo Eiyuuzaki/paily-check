@@ -161,6 +161,8 @@ func WithRetry(p interfaces.Vendor, retry int, timeoutMS int64, opt *interfaces.
 	return body, resp, redirects
 }
 
+var netDialContext = (&net.Dialer{}).DialContext
+
 // NetCat sends data to addr over the given network through p and returns the
 // raw response bytes.
 //
@@ -179,7 +181,7 @@ func NetCat(ctx context.Context, p interfaces.Vendor, addr string, data []byte, 
 		}
 		conn, err = p.DialTCP(ctx, addr, network)
 	} else {
-		conn, err = net.Dial(string(network), addr)
+		conn, err = netDialContext(ctx, string(network), addr)
 	}
 	if err != nil {
 		return nil, err

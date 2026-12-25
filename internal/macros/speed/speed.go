@@ -3,6 +3,7 @@ package speed
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -158,16 +159,30 @@ func downloadLoop(ctx context.Context, v interfaces.Vendor, url string, wc *writ
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport}
 
+	// Floor on a completed round trip so an instantly-EOF endpoint cannot spin
+	// the worker in a hot loop; normal download transfers are far longer.
+	const minIteration = 25 * time.Millisecond
 	for {
 		if ctx.Err() != nil {
 			return
 		}
+		iterStart := time.Now()
 		if err := downloadOnce(ctx, client, url, wc); err != nil {
 			// short pause before retry to avoid tight loop on persistent failure
 			select {
 			case <-ctx.Done():
 				return
 			case <-time.After(500 * time.Millisecond):
+			}
+			continue
+		}
+		if wait := minIteration - time.Since(iterStart); wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
 			}
 		}
 	}
@@ -186,6 +201,13 @@ func downloadOnce(ctx context.Context, client *http.Client, dlURL string, wc *wr
 		return err
 	}
 	defer resp.Body.Close()
+
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		// Drain a small prefix only; an error page is never throughput and a
+		// multi-gigabyte error body must not be read in full.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		return fmt.Errorf("speed download: unexpected HTTP status %d", resp.StatusCode)
+	}
 
 	if _, err := io.Copy(wc, resp.Body); err != nil {
 		if ctx.Err() != nil {
