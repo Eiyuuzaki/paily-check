@@ -17,6 +17,22 @@ import (
 
 const apiBodyTimeout = 7 * time.Minute
 
+// maxCoreBodyLimit bounds a single response body from core. Node lists can be
+// large, but an unbounded response must fail rather than OOM the checker or
+// decode a valid-looking prefix of an oversized body.
+var maxCoreBodyLimit int64 = 128 << 20
+
+func readCoreBody(r io.Reader, limit int64) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > limit {
+		return nil, fmt.Errorf("client: response exceeds %d bytes", limit)
+	}
+	return b, nil
+}
+
 // ---------------------------------------------------------------------------
 // Domain types
 // ---------------------------------------------------------------------------
@@ -146,7 +162,11 @@ func (c *Client) UrgentPending(ctx context.Context) (int, error) {
 	var out struct {
 		Pending *int `json:"pending"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	body, err := readCoreBody(resp.Body, maxCoreBodyLimit)
+	if err != nil {
+		return 0, err
+	}
+	if err := json.NewDecoder(bytes.NewReader(body)).Decode(&out); err != nil {
 		return 0, fmt.Errorf("client: decode pending: %w", err)
 	}
 	if out.Pending == nil || *out.Pending < 0 {
@@ -202,8 +222,12 @@ func (c *Client) getNodes(ctx context.Context, runID string, minutes int) ([]Nod
 		return nil, statusError(resp.StatusCode)
 	}
 
+	body, err := readCoreBody(resp.Body, maxCoreBodyLimit)
+	if err != nil {
+		return nil, err
+	}
 	var out checkNodesResponse
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := json.NewDecoder(bytes.NewReader(body)).Decode(&out); err != nil {
 		if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
 			return nil, err
 		}
@@ -260,6 +284,9 @@ func (c *Client) PostResults(ctx context.Context, runID string, urgent bool, res
 
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
 		return statusError(resp.StatusCode)
+	}
+	if _, err := readCoreBody(resp.Body, maxCoreBodyLimit); err != nil {
+		return fmt.Errorf("client: read results response: %w", err)
 	}
 	return nil
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -91,13 +92,30 @@ func (d *dohResolver) queryDNS(ctx context.Context, name string, rtype uint16) (
 		Status *int
 		Answer []map[string]interface{}
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	body, err := readDoHBody(resp.Body, maxDoHResponseBytes)
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
 		return nil, err
 	}
 	if out.Status == nil || (*out.Status != D.RcodeSuccess && *out.Status != D.RcodeNameError) {
 		return nil, fmt.Errorf("doh: unsuccessful DNS response")
 	}
 	return out.Answer, nil
+}
+
+const maxDoHResponseBytes int64 = 1 << 20
+
+func readDoHBody(r io.Reader, limit int64) ([]byte, error) {
+	body, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(body)) > limit {
+		return nil, fmt.Errorf("doh: response exceeds %d bytes", limit)
+	}
+	return body, nil
 }
 
 func rrtypeName(t uint16) string {

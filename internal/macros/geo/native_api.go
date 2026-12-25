@@ -287,9 +287,18 @@ func doNativeGeoRequest(ctx context.Context, v interfaces.Vendor, url string, he
 		return nil, fmt.Errorf("unexpected status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	return readGeoBody(resp.Body, maxNativeGeoBody)
+}
+
+const maxNativeGeoBody int64 = 1 << 20
+
+func readGeoBody(r io.Reader, limit int64) ([]byte, error) {
+	body, err := io.ReadAll(io.LimitReader(r, limit+1))
 	if err != nil {
 		return nil, err
+	}
+	if int64(len(body)) > limit {
+		return nil, fmt.Errorf("geo response exceeds %d bytes", limit)
 	}
 	return body, nil
 }
