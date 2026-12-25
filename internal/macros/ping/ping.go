@@ -282,11 +282,11 @@ func singlePingT(ctx context.Context, v interfaces.Vendor, rawURL string, timeou
 	defer cancel()
 
 	if strings.HasPrefix(rawURL, "https:") {
-		_, http, _, e := pingViaTraceT(ctx, v, rawURL, tr)
-		return int64(http), e
+		_, d, _, e := pingViaTraceT(ctx, v, rawURL, tr)
+		return d, e
 	}
-	_, http, _, e := pingViaNetCat(ctx, v, rawURL)
-	return int64(http), e
+	_, d, _, e := pingViaNetCat(ctx, v, rawURL)
+	return int64(d), e
 }
 
 // traceTransport dials every request through v and keeps connections alive so
@@ -312,14 +312,15 @@ func traceTransport(v interfaces.Vendor) *http.Transport {
 // Ping via HTTPS trace (TLS round-trip measurement)
 // ---------------------------------------------------------------------------
 
-func pingViaTrace(ctx context.Context, p interfaces.Vendor, url string) (rtt, req uint16, statusCode int, err error) {
+func pingViaTrace(ctx context.Context, p interfaces.Vendor, url string) (rtt, req int64, statusCode int, err error) {
 	return pingViaTraceT(ctx, p, url, nil)
 }
 
-func pingViaTraceT(ctx context.Context, p interfaces.Vendor, url string, tr *http.Transport) (rtt, req uint16, statusCode int, err error) {
+func pingViaTraceT(ctx context.Context, p interfaces.Vendor, url string, tr *http.Transport) (rtt, req int64, statusCode int, err error) {
 	transport := tr
 	if transport == nil {
 		transport = traceTransport(p)
+		defer transport.CloseIdleConnections()
 	}
 
 	httpReq, err := http.NewRequest("GET", url, nil)
@@ -327,22 +328,25 @@ func pingViaTraceT(ctx context.Context, p interfaces.Vendor, url string, tr *htt
 		return 0, 0, 0, err
 	}
 
-	var tlsEnd, writeStart, writeEnd int64
+	var tlsDone, gotConn, wroteHeaders, firstByte time.Time
 	trace := &httptrace.ClientTrace{
-		TLSHandshakeDone:     func(_ tls.ConnectionState, _ error) { tlsEnd = time.Now().UnixMilli() },
-		GotFirstResponseByte: func() { writeEnd = time.Now().UnixMilli() },
-		WroteHeaders:         func() { writeStart = time.Now().UnixMilli() },
+		GotConn:              func(_ httptrace.GotConnInfo) { gotConn = time.Now() },
+		TLSHandshakeDone:     func(_ tls.ConnectionState, _ error) { tlsDone = time.Now() },
+		GotFirstResponseByte: func() { firstByte = time.Now() },
+		WroteHeaders:         func() { wroteHeaders = time.Now() },
 	}
 	httpReq = httpReq.WithContext(httptrace.WithClientTrace(ctx, trace))
-	_ = writeStart // kept for reference; unused in return calculation
 
-	start := time.Now().UnixMilli()
+	start := time.Now()
 	resp, err := transport.RoundTrip(httpReq)
 	if err != nil {
 		return 0, 0, 0, err
 	}
 	defer resp.Body.Close()
-	connEnd := time.Now().UnixMilli()
+	connEnd := time.Now()
+	if firstByte.IsZero() {
+		firstByte = connEnd
+	}
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		return 0, 0, resp.StatusCode, fmt.Errorf("unexpected probe HTTP status %d", resp.StatusCode)
 	}
@@ -354,10 +358,32 @@ func pingViaTraceT(ctx context.Context, p interfaces.Vendor, url string, tr *htt
 	}
 
 	if !strings.HasPrefix(url, "https:") {
-		return uint16(connEnd - start), uint16(connEnd - start), resp.StatusCode, nil
+		ms := connEnd.Sub(start).Milliseconds()
+		return ms, ms, resp.StatusCode, nil
 	}
 	if resp.TLS != nil && resp.TLS.HandshakeComplete {
-		return uint16(writeEnd - tlsEnd), uint16(writeEnd - start), resp.StatusCode, nil
+		// A reused TLS connection does not fire TLSHandshakeDone. Measure from
+		// this request's write on reuse, and never mix epoch timestamps with a
+		// zero handshake time. time.Time subtraction uses the monotonic clock.
+		from := tlsDone
+		if from.IsZero() {
+			from = wroteHeaders
+			if from.IsZero() {
+				from = gotConn
+			}
+			if from.IsZero() {
+				from = start
+			}
+		}
+		ms := firstByte.Sub(from).Milliseconds()
+		if ms < 0 {
+			ms = 0
+		}
+		reqMs := firstByte.Sub(start).Milliseconds()
+		if reqMs < 0 {
+			reqMs = 0
+		}
+		return ms, reqMs, resp.StatusCode, nil
 	}
 	return 0, 0, 0, fmt.Errorf("TLS handshake did not complete")
 }
@@ -424,7 +450,13 @@ func pingViaNetCat(ctx context.Context, p interfaces.Vendor, rawURL string) (rtt
 
 	tcpRTT := time.Since(tcpStart).Milliseconds()
 	connRTT := time.Since(connStart).Milliseconds()
-	statusCode, _ = saferParseHTTPStatus(reader)
+	statusCode, err = saferParseHTTPStatus(reader)
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("parse status 1: %w", err)
+	}
+	if statusCode < http.StatusOK || statusCode >= http.StatusMultipleChoices {
+		return 0, 0, statusCode, fmt.Errorf("unexpected probe HTTP status %d", statusCode)
+	}
 	for reader.Buffered() > 0 {
 		_, _, _ = reader.ReadLine()
 	}
@@ -435,16 +467,17 @@ func pingViaNetCat(ctx context.Context, p interfaces.Vendor, rawURL string) (rtt
 		return uint16(tcpRTT), uint16(connRTT), statusCode, nil
 	}
 	if _, err := reader.Peek(1); err != nil {
-		if err == io.EOF {
-			return uint16(tcpRTT), uint16(connRTT), statusCode, nil
-		}
 		return uint16(tcpRTT), uint16(connRTT), statusCode, nil
 	}
 	tcpRTT = time.Since(tcpStart).Milliseconds()
 	statusCode2, err2 := saferParseHTTPStatus(reader)
-	if err2 == nil {
-		statusCode = statusCode2
+	if err2 != nil {
+		return 0, 0, statusCode, fmt.Errorf("parse status 2: %w", err2)
 	}
+	if statusCode2 < http.StatusOK || statusCode2 >= http.StatusMultipleChoices {
+		return 0, 0, statusCode2, fmt.Errorf("unexpected probe HTTP status %d", statusCode2)
+	}
+	statusCode = statusCode2
 
 	return uint16(tcpRTT), uint16(connRTT), statusCode, nil
 }

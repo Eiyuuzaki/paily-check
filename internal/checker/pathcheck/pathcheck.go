@@ -68,7 +68,7 @@ func Verify(ctx context.Context, nodes []client.Node, vendorBase interfaces.Vend
 				Avg:       1,
 				TimeoutMS: cfg.TimeoutMS,
 			})
-			if pr.LatencyMS >= 0 {
+			if pr.Success > 0 && pr.LatencyMS >= 0 {
 				out.OK = true
 				out.LatencyMS = pr.LatencyMS
 				out.FailReason = ""
